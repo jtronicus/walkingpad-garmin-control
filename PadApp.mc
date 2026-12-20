@@ -1,4 +1,6 @@
 using Toybox.Application;
+using Toybox.Activity;
+using Toybox.ActivityMonitor;
 using Toybox.BluetoothLowEnergy as Ble;
 using Toybox.Graphics;
 using Toybox.Lang;
@@ -27,8 +29,9 @@ class WalkingPadApp extends Application.AppBase {
 // BLE delegate and state machine for the KS-HD-A1PCRS treadmill.
 // Registers both the vendor unlock profile and the standard FTMS (0x1826) profile,
 // serializes CCCD/characteristic writes through a FIFO queue, enforces a 150ms settle
-// delay after the vendor unlock handshake, parses 0x2ACD treadmill metrics, and blocks
-// speed writes while the belt is stationary.
+// delay after the vendor unlock handshake, parses 0x2ACD treadmill metrics (including
+// elapsed-time fallback when a controller omits flag bit 10), blocks speed writes while
+// stationary, and derives speed steps from live current speed.
 class WalkingPadBle extends Ble.BleDelegate {
     // Vendor-specific GATT UUIDs used to unlock FTMS write control on KS-HD-A1PCRS.
     const VENDOR_SERVICE_UUID = Ble.stringToUuid("24e2521c-f63b-48ed-85be-c5330a00fdf7");
@@ -62,13 +65,15 @@ class WalkingPadBle extends Ble.BleDelegate {
     var namedCount = 0;
     var uuid1826Count = 0;
 
-    // User-selected target speed in tenths of MPH (20 = 2.0 mph).
-    var currentSpeedMphTenths = 20;
-
     // Parsed live telemetry from FTMS Treadmill Data (0x2ACD).
-    var liveSpeedKmhTenths = 0;
+    // Stored at full 0.01 km/h precision to avoid double-rounding when converting to MPH.
+    var liveSpeedKmhHundredths = 0;
+    var lastRequestedMphTenths = 0;
+    var lastSpeedCmdMs = 0;
     var totalDistanceMeters = 0;
     var elapsedSeconds = 0;
+    var hasFtmsElapsedField = false;
+    var lastElapsedTickMs = 0;
     var isMoving = false;
 
     // Connection, profile registration, and handshake state.
@@ -140,9 +145,13 @@ class WalkingPadBle extends Ble.BleDelegate {
         isPairing = false;
         isConnected = false;
         isMoving = false;
-        liveSpeedKmhTenths = 0;
+        liveSpeedKmhHundredths = 0;
+        lastRequestedMphTenths = 0;
+        lastSpeedCmdMs = 0;
         totalDistanceMeters = 0;
         elapsedSeconds = 0;
+        hasFtmsElapsedField = false;
+        lastElapsedTickMs = 0;
         vendorWriteChar = null;
         ftmsCpChar = null;
         batchCount = 0;
@@ -163,6 +172,7 @@ class WalkingPadBle extends Ble.BleDelegate {
         unlocked = false;
         hasControl = false;
         isMoving = false;
+        lastElapsedTickMs = 0;
         Ble.setScanState(Ble.SCAN_STATE_OFF);
         isPairing = false;
         if (device != null) {
@@ -260,6 +270,8 @@ class WalkingPadBle extends Ble.BleDelegate {
             isPairing = false;
             isConnected = true;
             isMoving = false;
+            hasFtmsElapsedField = false;
+            lastElapsedTickMs = 0;
             queue = [];
             busy = false;
             unlocked = false;
@@ -290,6 +302,7 @@ class WalkingPadBle extends Ble.BleDelegate {
             unlocked = false;
             hasControl = false;
             isMoving = false;
+            lastElapsedTickMs = 0;
             isPairing = false;
             isConnected = false;
             vendorWriteChar = null;
@@ -325,7 +338,7 @@ class WalkingPadBle extends Ble.BleDelegate {
             armUnlockTimer();
             return;
         }
-        detailText = "WR OK " + formatTenths(currentSpeedMphTenths);
+        detailText = "WR OK " + formatTenths(getLiveSpeedMphTenths());
         WatchUi.requestUpdate();
         drainQueue();
     }
@@ -364,18 +377,21 @@ class WalkingPadBle extends Ble.BleDelegate {
     }
 
     // Parses Bluetooth SIG FTMS Treadmill Data (0x2ACD) little-endian fields based on the 16-bit flags mask.
+    // Byte lengths follow the Bluetooth SIG FTMS 0x2ACD specification.
+    // When no FTMS elapsed field is present in notifications, accumulates elapsed seconds while moving.
     private function parseFtmsTreadmillData(value as Lang.ByteArray) {
         if (value == null || value.size() < 4) {
             return;
         }
         var flags = (value[0] & 0xFF) | ((value[1] & 0xFF) << 8);
         var idx = 2;
+        var parsedElapsed = false;
 
         // Bit 0 == 0 means Instantaneous Speed (uint16 LE, 0.01 km/h) is present.
         if ((flags & 0x0001) == 0) {
             if (idx + 1 < value.size()) {
                 var speedRaw = (value[idx] & 0xFF) | ((value[idx + 1] & 0xFF) << 8);
-                liveSpeedKmhTenths = Math.round(speedRaw / 10.0).toNumber();
+                liveSpeedKmhHundredths = speedRaw;
                 isMoving = (speedRaw > 0);
                 if (isMoving && (statusText.equals("RDY") || statusText.equals("UNLOCK"))) {
                     statusText = "RUN";
@@ -387,28 +403,47 @@ class WalkingPadBle extends Ble.BleDelegate {
         }
 
         // Advance past optional fields according to their flag bits so offsets stay aligned.
-        if ((flags & 0x0002) != 0) { idx += 2; } // Average Speed
+        if ((flags & 0x0002) != 0) { idx += 2; } // Average Speed (uint16)
         if ((flags & 0x0004) != 0) { // Total Distance (uint24 LE, meters)
             if (idx + 2 < value.size()) {
                 totalDistanceMeters = (value[idx] & 0xFF)
-                    | ((value[idx + 1] & 0xFF) << 8)
-                    | ((value[idx + 2] & 0xFF) << 16);
+                | ((value[idx + 1] & 0xFF) << 8)
+                | ((value[idx + 2] & 0xFF) << 16);
                 idx += 3;
             }
         }
-        if ((flags & 0x0008) != 0) { idx += 3; } // Inclination + Ramp Angle
-        if ((flags & 0x0010) != 0) { idx += 2; } // Elevation Gain
-        if ((flags & 0x0020) != 0) { idx += 3; } // Instantaneous Pace + Average Pace
-        if ((flags & 0x0040) != 0) { idx += 5; } // Energy
-        if ((flags & 0x0080) != 0) { idx += 1; } // Heart Rate
-        if ((flags & 0x0100) != 0) { idx += 1; } // Metabolic Equivalent
-        if ((flags & 0x0200) != 0) { idx += 4; } // Elapsed Time + Remaining Time
-        if ((flags & 0x0400) != 0) { idx += 2; } // Force + Power
-        if ((flags & 0x0800) != 0) { // Elapsed Time (uint16 LE, seconds)
+        if ((flags & 0x0008) != 0) { idx += 4; } // Inclination (sint16) + Ramp Angle (sint16)
+        if ((flags & 0x0010) != 0) { idx += 4; } // Elevation Gain: Positive (uint16) + Negative (uint16)
+        if ((flags & 0x0020) != 0) { idx += 1; } // Instantaneous Pace (uint8)
+        if ((flags & 0x0040) != 0) { idx += 1; } // Average Pace (uint8)
+        if ((flags & 0x0080) != 0) { idx += 5; } // Expended Energy: Total (uint16) + /hr (uint16) + /min (uint8)
+        if ((flags & 0x0100) != 0) { idx += 1; } // Heart Rate (uint8)
+        if ((flags & 0x0200) != 0) { idx += 1; } // Metabolic Equivalent (uint8)
+        if ((flags & 0x0400) != 0) { // Elapsed Time (uint16 LE, seconds)
             if (idx + 1 < value.size()) {
                 elapsedSeconds = (value[idx] & 0xFF) | ((value[idx + 1] & 0xFF) << 8);
-                idx += 2;
+                parsedElapsed = true;
             }
+            idx += 2;
+        }
+        if ((flags & 0x0800) != 0) { idx += 2; } // Remaining Time (uint16 LE, seconds)
+
+        var nowMs = System.getTimer();
+        if (parsedElapsed) {
+            hasFtmsElapsedField = true;
+            lastElapsedTickMs = nowMs;
+        } else if (!hasFtmsElapsedField && isMoving) {
+            if (lastElapsedTickMs > 0 && nowMs >= lastElapsedTickMs) {
+                var deltaSec = (nowMs - lastElapsedTickMs) / 1000;
+                if (deltaSec > 0) {
+                    elapsedSeconds += deltaSec;
+                    lastElapsedTickMs += deltaSec * 1000;
+                }
+            } else {
+                lastElapsedTickMs = nowMs;
+            }
+        } else if (!isMoving) {
+            lastElapsedTickMs = 0;
         }
     }
 
@@ -419,13 +454,32 @@ class WalkingPadBle extends Ble.BleDelegate {
         drainQueue();
     }
 
-    // Clamps target speed (1.0–6.0 mph), guards against sending speed while stopped,
-    // converts MPH to FTMS 0.01 km/h, and enqueues Control Point opcode 0x02 (Set Target Speed).
-    function setSpeedMphTenths(tenthsMph) {
-        if (tenthsMph < MIN_SPEED_TENTHS) { tenthsMph = MIN_SPEED_TENTHS; }
-        if (tenthsMph > MAX_SPEED_TENTHS) { tenthsMph = MAX_SPEED_TENTHS; }
-        currentSpeedMphTenths = tenthsMph;
+    // Toggles belt start/stop using FTMS Control Point opcodes 0x07 (Start/Resume) and 0x08 (Stop/Pause).
+    function toggleStartStop() {
+        if (!isConnected || ftmsCpChar == null || vendorWriteChar == null) {
+            detailText = "NOT READY";
+            return;
+        }
 
+        if (!unlocked || !hasControl) {
+            enqueueUnlockAndRequestControl();
+        }
+
+        if (isMoving) {
+            // Stop/Pause belt (0x08, 0x02 = Stop)
+            enqueueChar(FTMS_SERVICE_UUID, FTMS_CP_UUID, [0x08, 0x02]b, Ble.WRITE_TYPE_DEFAULT);
+            detailText = "STOPPING";
+        } else {
+            // Start/Resume belt (0x07)
+            lastElapsedTickMs = System.getTimer();
+            enqueueChar(FTMS_SERVICE_UUID, FTMS_CP_UUID, [0x07]b, Ble.WRITE_TYPE_DEFAULT);
+            detailText = "STARTING";
+        }
+    }
+
+    // Adjusts speed relative to the live current speed (in tenths of MPH) rather than a cached target,
+    // using a 2-second grace window so rapid presses don't get stuck waiting for the belt to report.
+    function adjustSpeedFromCurrent(deltaTenthsMph) {
         if (!isConnected || ftmsCpChar == null || vendorWriteChar == null) {
             detailText = "NOT READY";
             return;
@@ -437,19 +491,34 @@ class WalkingPadBle extends Ble.BleDelegate {
             return;
         }
 
+        var nowMs = System.getTimer();
+        var baseTenthsMph = getLiveSpeedMphTenths();
+        if (lastSpeedCmdMs > 0 && (nowMs - lastSpeedCmdMs) < 2000 && lastRequestedMphTenths > 0) {
+            baseTenthsMph = lastRequestedMphTenths;
+        }
+
+        var nextTenthsMph = baseTenthsMph + deltaTenthsMph;
+        if (nextTenthsMph < MIN_SPEED_TENTHS) { nextTenthsMph = MIN_SPEED_TENTHS; }
+        if (nextTenthsMph > MAX_SPEED_TENTHS) { nextTenthsMph = MAX_SPEED_TENTHS; }
+
+        lastRequestedMphTenths = nextTenthsMph;
+        lastSpeedCmdMs = nowMs;
+
         if (!unlocked || !hasControl) {
             enqueueUnlockAndRequestControl();
         }
 
-        var kmh = (tenthsMph / 10.0) * KM_PER_MILE;
+        // FTMS Target Speed (0x02) expects uint16 in 0.01 km/h.
+        var kmh = (nextTenthsMph / 10.0) * KM_PER_MILE;
         var rawKmhHundredths = Math.round(kmh * 100.0).toNumber();
         var payload = [0x02, rawKmhHundredths & 0xFF, (rawKmhHundredths >> 8) & 0xFF]b;
         enqueueChar(FTMS_SERVICE_UUID, FTMS_CP_UUID, payload, Ble.WRITE_TYPE_DEFAULT);
+        detailText = "SET " + formatTenths(nextTenthsMph);
     }
 
-    // Converts parsed live km/h telemetry into tenths of MPH for display.
+    // Converts parsed live 0.01 km/h telemetry into tenths of MPH for display and relative stepping.
     function getLiveSpeedMphTenths() {
-        var mph = (liveSpeedKmhTenths / 10.0) / KM_PER_MILE;
+        var mph = (liveSpeedKmhHundredths / 100.0) / KM_PER_MILE;
         return Math.round(mph * 10.0).toNumber();
     }
 
@@ -573,13 +642,19 @@ class WalkingPadBle extends Ble.BleDelegate {
     }
 }
 
-// 6-line watch UI:
-// 1. Elapsed time (treadmill)
-// 2. Current speed (MPH, treadmill)
-// 3. Watch clock (largest)
-// 4. Target speed (MPH, second largest)
-// 5. Total distance (miles, treadmill)
-// 6. Debug text (smallest)
+// Watch UI:
+// - 6 data/debug lines:
+//   1. Elapsed time (treadmill)
+//   2. Current speed (MPH, treadmill)
+//   3. Watch clock (largest)
+//   4. Total distance (miles, treadmill)
+//   5. Heart rate & Steps (watch sensors)
+//   6. Debug text (smallest)
+// - Edge button hint indicators:
+//   Upper-right: Start/Stop triangle or stop square
+//   Lower-right: Exit/disconnect X
+//   Middle-left: Speed up +
+//   Lower-left: Speed down -
 class PadView extends WatchUi.View {
     var ble;
 
@@ -603,7 +678,69 @@ class PadView extends WatchUi.View {
         return hour.toString() + ":" + minStr;
     }
 
-    // Measures font heights dynamically and distributes vertical gaps evenly across all 6 lines.
+    // Draws compact edge glyphs hinting at the four mapped hardware buttons.
+    private function drawEdgeHints(dc, w, h) {
+        var cx = w / 2;
+        var cy = h / 2;
+        var r = (w < h ? w : h) / 2;
+
+        // Upper-right: Start (triangle) when stopped, Stop (square) when moving.
+        var urX = cx + Math.round(r * 0.84).toNumber();
+        var urY = cy - Math.round(r * 0.42).toNumber();
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        if (ble.isMoving) {
+            dc.fillRectangle(urX - 5, urY - 5, 10, 10);
+        } else {
+            dc.fillPolygon([
+                [urX - 4, urY - 6],
+                [urX - 4, urY + 6],
+                [urX + 6, urY]
+            ]);
+        }
+
+        // Lower-right: Disconnect / exit (X).
+        var lrX = cx + Math.round(r * 0.84).toNumber();
+        var lrY = cy + Math.round(r * 0.42).toNumber();
+        dc.setPenWidth(2);
+        dc.drawLine(lrX - 5, lrY - 5, lrX + 5, lrY + 5);
+        dc.drawLine(lrX - 5, lrY + 5, lrX + 5, lrY - 5);
+
+        // Middle-left: Increase speed (+).
+        var mlX = cx - Math.round(r * 0.88).toNumber();
+        var mlY = cy;
+        dc.drawLine(mlX - 5, mlY, mlX + 5, mlY);
+        dc.drawLine(mlX, mlY - 5, mlX, mlY + 5);
+
+        // Lower-left: Decrease speed (-).
+        var llX = cx - Math.round(r * 0.88).toNumber();
+        var llY = cy + Math.round(r * 0.42).toNumber();
+        dc.drawLine(llX - 5, llY, llX + 5, llY);
+    }
+
+    // Formats current watch heart rate (bpm) and daily step count.
+    function getWatchSensorsLine() {
+        var hrStr = "--";
+        var actInfo = Activity.getActivityInfo();
+        if (actInfo != null && actInfo.currentHeartRate != null) {
+            hrStr = actInfo.currentHeartRate.toString();
+        } else {
+            var hrIter = ActivityMonitor.getHeartRateHistory(1, true);
+            var sample = (hrIter != null) ? hrIter.next() : null;
+            if (sample != null && sample.heartRate != null && sample.heartRate != ActivityMonitor.INVALID_HR_SAMPLE) {
+                hrStr = sample.heartRate.toString();
+            }
+        }
+
+        var stepsStr = "--";
+        var monInfo = ActivityMonitor.getInfo();
+        if (monInfo != null && monInfo.steps != null) {
+            stepsStr = monInfo.steps.toString();
+        }
+
+        return "HR " + hrStr + "  STP " + stepsStr;
+    }
+
+    // Measures font heights dynamically and distributes vertical gaps evenly across all lines.
     function onUpdate(dc) {
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
         dc.clear();
@@ -612,18 +749,20 @@ class PadView extends WatchUi.View {
         var h = dc.getHeight();
         var cx = w / 2;
 
+        drawEdgeHints(dc, w, h);
+
         var line1 = "TIME " + ble.formatElapsed();
         var line2 = "SPD " + ble.formatTenths(ble.getLiveSpeedMphTenths()) + " mph";
         var line3 = formatClockTime();
-        var line4 = "TGT " + ble.formatTenths(ble.currentSpeedMphTenths) + " mph";
-        var line5 = "DIST " + ble.formatHundredths(ble.getDistanceMilesHundredths()) + " mi";
+        var line4 = "DIST " + ble.formatHundredths(ble.getDistanceMilesHundredths()) + " mi";
+        var line5 = getWatchSensorsLine();
         var line6 = ble.getDebugSummary();
 
         var f1 = Graphics.FONT_SMALL;
-        var f2 = Graphics.FONT_SMALL;
+        var f2 = Graphics.FONT_MEDIUM;
         var f3 = Graphics.FONT_LARGE;
-        var f4 = Graphics.FONT_MEDIUM;
-        var f5 = Graphics.FONT_SMALL;
+        var f4 = Graphics.FONT_SMALL;
+        var f5 = Graphics.FONT_TINY;
         var f6 = Graphics.FONT_XTINY;
 
         var h1 = dc.getFontHeight(f1);
@@ -659,7 +798,11 @@ class PadView extends WatchUi.View {
     }
 }
 
-// Hardware button / behavior mapping for scanning, disconnecting, and 0.1 MPH speed steps.
+// Hardware button / behavior mapping:
+// - Upper-right (onSelect): Start/Stop treadmill
+// - Lower-right (onBack): Disconnect and exit app
+// - Middle-left (onPreviousPage): Increase speed by 0.1 MPH from current speed
+// - Lower-left (onNextPage): Decrease speed by 0.1 MPH from current speed
 class PadInputDelegate extends WatchUi.BehaviorDelegate {
     var ble;
 
@@ -669,23 +812,25 @@ class PadInputDelegate extends WatchUi.BehaviorDelegate {
     }
 
     function onSelect() {
-        ble.startScan();
+        ble.toggleStartStop();
+        WatchUi.requestUpdate();
         return true;
     }
 
-    function onMenu() {
+    function onBack() {
         ble.stopScanOrDisconnect();
+        WatchUi.popView(WatchUi.SLIDE_IMMEDIATE);
         return true;
     }
 
     function onPreviousPage() {
-        ble.setSpeedMphTenths(ble.currentSpeedMphTenths + 1);
+        ble.adjustSpeedFromCurrent(1);
         WatchUi.requestUpdate();
         return true;
     }
 
     function onNextPage() {
-        ble.setSpeedMphTenths(ble.currentSpeedMphTenths - 1);
+        ble.adjustSpeedFromCurrent(-1);
         WatchUi.requestUpdate();
         return true;
     }
